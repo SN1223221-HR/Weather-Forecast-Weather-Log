@@ -73,6 +73,12 @@
     .row > * {
       flex: 1;
     }
+    .note {
+      font-size: 11px;
+      color: #5f6368;
+      line-height: 1.5;
+      margin-top: 4px;
+    }
     .msg {
       margin-top: 8px;
       font-size: 12px;
@@ -95,6 +101,7 @@
 </head>
 <body>
   <div id="statusBadge" class="badge">読み込み中...</div>
+  <div id="initMsg" class="msg"></div>
 
   <section>
     <h3>翌日の天気予想</h3>
@@ -142,6 +149,15 @@
     <div id="pastMsg" class="msg"></div>
   </section>
 
+  <section>
+    <h3>自動実行トリガー</h3>
+    <div class="note">
+      初回に1回押すと、正誤判定・メール配信・設定シートの時刻変更への自動追従が有効になります。
+    </div>
+    <button id="btnSetupTriggers" class="sub" onclick="runSetupTriggers()">トリガーをセットアップ / 同期</button>
+    <div id="triggerMsg" class="msg"></div>
+  </section>
+
   <script>
     let currentYear = new Date().getFullYear();
     let lastPastData = null;
@@ -149,7 +165,7 @@
     window.addEventListener('DOMContentLoaded', () => {
       google.script.run
         .withSuccessHandler(initUI)
-        .withFailureHandler(err => showMsg('forecastMsg', err.message, true))
+        .withFailureHandler(err => showMsg('initMsg', err.message, true))
         .getInitialSidebarData();
     });
 
@@ -163,6 +179,10 @@
         ? `${data.locationName}（テストモード: DRY_RUN）`
         : `${data.locationName}（本番モード）`;
       if (data.dryRun) badge.classList.add('dry');
+
+      if (data.createdSheets && data.createdSheets.length > 0) {
+        showMsg('initMsg', `シートを自動作成しました: ${data.createdSheets.join(', ')}`, false);
+      }
 
       const preset = document.getElementById('pYearPreset');
       const offsets = [1, 2, 3, 5, 10, 20, 30, 50];
@@ -249,6 +269,23 @@
           showMsg('pastMsg', err.message, true);
         })
         .savePastDayWeather(lastPastData);
+    }
+
+    function runSetupTriggers() {
+      const btn = document.getElementById('btnSetupTriggers');
+      btn.disabled = true;
+      showMsg('triggerMsg', 'トリガーを反映中...', false);
+
+      google.script.run
+        .withSuccessHandler(res => {
+          btn.disabled = false;
+          showMsg('triggerMsg', res.message, false);
+        })
+        .withFailureHandler(err => {
+          btn.disabled = false;
+          showMsg('triggerMsg', err.message, true);
+        })
+        .setupTriggersFromSidebar();
     }
 
     function showMsg(id, text, isErr) {
