@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <base target="_top">
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 13px;
+      color: #222;
+      margin: 0;
+      padding: 12px;
+      background: #fafafa;
+    }
+    .badge {
+      display: inline-block;
+      font-size: 11px;
+      padding: 2px 6px;
+      border-radius: 4px;
+      background: #e8f0fe;
+      color: #1967d2;
+      margin-bottom: 10px;
+    }
+    .badge.dry {
+      background: #fef7e0;
+      color: #b06000;
+    }
+    section {
+      background: #fff;
+      border: 1px solid #e0e0e0;
+      border-radius: 6px;
+      padding: 12px;
+      margin-bottom: 14px;
+    }
+    h3 {
+      margin: 0 0 10px;
+      font-size: 14px;
+      border-bottom: 1px solid #eee;
+      padding-bottom: 6px;
+    }
+    label {
+      display: block;
+      margin: 8px 0 4px;
+      font-weight: 600;
+      font-size: 12px;
+    }
+    input, select, button {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 7px 8px;
+      font-size: 13px;
+      border: 1px solid #ccc;
+      border-radius: 4px;
+    }
+    button {
+      margin-top: 10px;
+      background: #1a73e8;
+      color: #fff;
+      border: none;
+      cursor: pointer;
+      font-weight: 600;
+    }
+    button:disabled {
+      background: #9aa0a6;
+      cursor: not-allowed;
+    }
+    button.sub {
+      background: #5f6368;
+    }
+    .row {
+      display: flex;
+      gap: 6px;
+    }
+    .row > * {
+      flex: 1;
+    }
+    .msg {
+      margin-top: 8px;
+      font-size: 12px;
+      min-height: 16px;
+      color: #137333;
+    }
+    .msg.err {
+      color: #c5221f;
+    }
+    .result-box {
+      margin-top: 10px;
+      padding: 8px;
+      background: #f1f3f4;
+      border-radius: 4px;
+      font-size: 12px;
+      line-height: 1.6;
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <div id="statusBadge" class="badge">読み込み中...</div>
+
+  <section>
+    <h3>翌日の天気予想</h3>
+    <label for="fDate">対象日</label>
+    <input type="date" id="fDate">
+
+    <label for="fWeather">予想天気</label>
+    <select id="fWeather">
+      <option value="晴れ">晴れ</option>
+      <option value="曇り">曇り</option>
+      <option value="雨">雨</option>
+      <option value="雪">雪</option>
+    </select>
+
+    <label for="fTemp">予想最高気温 (℃)</label>
+    <input type="number" id="fTemp" step="0.5" placeholder="例: 18.5">
+
+    <label for="fMemo">メモ（任意）</label>
+    <input type="text" id="fMemo" placeholder="一言メモ">
+
+    <button id="btnSaveForecast" onclick="submitForecast()">予想を登録</button>
+    <div id="forecastMsg" class="msg"></div>
+  </section>
+
+  <section>
+    <h3>過去同日の天気を見る</h3>
+    <label for="pBaseDate">基準日</label>
+    <input type="date" id="pBaseDate">
+
+    <label for="pYear">遡る年（1940年〜）</label>
+    <div class="row">
+      <select id="pYearPreset" onchange="syncYearFromPreset()"></select>
+      <input type="number" id="pYear" min="1940" placeholder="西暦">
+    </div>
+
+    <button id="btnFetchPast" onclick="lookupPast()">過去データを取得</button>
+
+    <div id="pastResult" class="result-box">
+      <div><strong id="rDate"></strong></div>
+      <div>天気：<span id="rWeather"></span></div>
+      <div>気温：最高 <span id="rMax"></span>℃ / 最低 <span id="rMin"></span>℃</div>
+      <div>湿度：平均 <span id="rHum"></span>%</div>
+      <button id="btnSavePast" class="sub" onclick="savePast()">この結果をシートに記録</button>
+    </div>
+    <div id="pastMsg" class="msg"></div>
+  </section>
+
+  <script>
+    let currentYear = new Date().getFullYear();
+    let lastPastData = null;
+
+    window.addEventListener('DOMContentLoaded', () => {
+      google.script.run
+        .withSuccessHandler(initUI)
+        .withFailureHandler(err => showMsg('forecastMsg', err.message, true))
+        .getInitialSidebarData();
+    });
+
+    function initUI(data) {
+      currentYear = data.currentYear;
+      document.getElementById('fDate').value = data.tomorrowStr;
+      document.getElementById('pBaseDate').value = data.todayStr;
+
+      const badge = document.getElementById('statusBadge');
+      badge.textContent = data.dryRun
+        ? `${data.locationName}（テストモード: DRY_RUN）`
+        : `${data.locationName}（本番モード）`;
+      if (data.dryRun) badge.classList.add('dry');
+
+      const preset = document.getElementById('pYearPreset');
+      const offsets = [1, 2, 3, 5, 10, 20, 30, 50];
+      offsets.forEach(n => {
+        const y = currentYear - n;
+        if (y >= 1940) {
+          const opt = document.createElement('option');
+          opt.value = y;
+          opt.textContent = `${n}年前 (${y})`;
+          preset.appendChild(opt);
+        }
+      });
+      document.getElementById('pYear').value = currentYear - 1;
+    }
+
+    function syncYearFromPreset() {
+      const val = document.getElementById('pYearPreset').value;
+      if (val) document.getElementById('pYear').value = val;
+    }
+
+    function submitForecast() {
+      const btn = document.getElementById('btnSaveForecast');
+      btn.disabled = true;
+      showMsg('forecastMsg', '登録中...', false);
+
+      const payload = {
+        date: document.getElementById('fDate').value,
+        weather: document.getElementById('fWeather').value,
+        temp: document.getElementById('fTemp').value,
+        memo: document.getElementById('fMemo').value,
+      };
+
+      google.script.run
+        .withSuccessHandler(res => {
+          btn.disabled = false;
+          showMsg('forecastMsg', res.message, false);
+        })
+        .withFailureHandler(err => {
+          btn.disabled = false;
+          showMsg('forecastMsg', err.message, true);
+        })
+        .saveForecast(payload);
+    }
+
+    function lookupPast() {
+      const btn = document.getElementById('btnFetchPast');
+      btn.disabled = true;
+      showMsg('pastMsg', '取得中...', false);
+
+      const baseDate = document.getElementById('pBaseDate').value;
+      const year = document.getElementById('pYear').value;
+
+      google.script.run
+        .withSuccessHandler(res => {
+          btn.disabled = false;
+          lastPastData = res;
+          document.getElementById('rDate').textContent = res.date;
+          document.getElementById('rWeather').textContent = res.weather;
+          document.getElementById('rMax').textContent = res.tempMax;
+          document.getElementById('rMin').textContent = res.tempMin;
+          document.getElementById('rHum').textContent = res.humidity !== '' ? res.humidity : '-';
+          document.getElementById('pastResult').style.display = 'block';
+          showMsg('pastMsg', '', false);
+        })
+        .withFailureHandler(err => {
+          btn.disabled = false;
+          showMsg('pastMsg', err.message, true);
+        })
+        .fetchPastDayWeather(baseDate, year);
+    }
+
+    function savePast() {
+      if (!lastPastData) return;
+      const btn = document.getElementById('btnSavePast');
+      btn.disabled = true;
+
+      google.script.run
+        .withSuccessHandler(res => {
+          btn.disabled = false;
+          showMsg('pastMsg', res.message, false);
+        })
+        .withFailureHandler(err => {
+          btn.disabled = false;
+          showMsg('pastMsg', err.message, true);
+        })
+        .savePastDayWeather(lastPastData);
+    }
+
+    function showMsg(id, text, isErr) {
+      const el = document.getElementById(id);
+      el.textContent = text;
+      el.className = isErr ? 'msg err' : 'msg';
+    }
+  </script>
+</body>
+</html>
