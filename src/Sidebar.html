@@ -84,6 +84,7 @@
       font-size: 12px;
       min-height: 16px;
       color: #137333;
+      word-break: break-word;
     }
     .msg.err {
       color: #c5221f;
@@ -117,7 +118,7 @@
     </select>
 
     <label for="fTemp">予想最高気温 (℃)</label>
-    <input type="number" id="fTemp" step="0.5" placeholder="例: 18.5">
+    <input type="number" id="fTemp" step="0.5" min="-50" max="60" placeholder="例: 18.5">
 
     <label for="fMemo">メモ（任意）</label>
     <input type="text" id="fMemo" placeholder="一言メモ">
@@ -174,7 +175,7 @@
 
       google.script.run
         .withSuccessHandler(initUI)
-        .withFailureHandler(err => showMsg('initMsg', err.message, true))
+        .withFailureHandler(err => showMsg('initMsg', getErrMsg(err), true))
         .getInitialSidebarData();
     });
 
@@ -240,9 +241,16 @@
     }
 
     function submitForecast() {
+      const dateVal = document.getElementById('fDate').value.trim();
       const tempVal = document.getElementById('fTemp').value.trim();
-      if (tempVal === '') {
-        showMsg('forecastMsg', '予想最高気温を入力してください。', true);
+      const tempNum = Number(tempVal);
+
+      if (!dateVal) {
+        showMsg('forecastMsg', '対象日を選択してください。', true);
+        return;
+      }
+      if (tempVal === '' || !Number.isFinite(tempNum) || tempNum < -50 || tempNum > 60) {
+        showMsg('forecastMsg', '予想最高気温は -50〜60 の数値で入力してください。', true);
         return;
       }
 
@@ -251,7 +259,7 @@
       showMsg('forecastMsg', '登録中...', false);
 
       const payload = {
-        date: document.getElementById('fDate').value,
+        date: dateVal,
         weather: document.getElementById('fWeather').value,
         temp: tempVal,
         memo: document.getElementById('fMemo').value,
@@ -264,21 +272,34 @@
         })
         .withFailureHandler(err => {
           btn.disabled = false;
-          showMsg('forecastMsg', err.message, true);
+          showMsg('forecastMsg', getErrMsg(err), true);
         })
         .saveForecast(payload);
     }
 
     function lookupPast() {
+      const baseDate = document.getElementById('pBaseDate').value.trim();
+      const yearRaw = document.getElementById('pYear').value.trim();
+      const yearNum = Number(yearRaw);
+
+      if (!baseDate) {
+        showMsg('pastMsg', '基準日を選択してください。', true);
+        return;
+      }
+      if (yearRaw === '' || !Number.isInteger(yearNum) || yearNum < 1940 || yearNum > currentYear) {
+        showMsg('pastMsg', `年は 1940〜${currentYear} の整数で入力してください。`, true);
+        return;
+      }
+
       const btn = document.getElementById('btnFetchPast');
+      const saveBtn = document.getElementById('btnSavePast');
       btn.disabled = true;
       lastPastData = null;
       document.getElementById('pastResult').style.display = 'none';
       document.getElementById('pMemo').value = '';
+      saveBtn.disabled = false;
+      saveBtn.textContent = 'この結果をシートに記録';
       showMsg('pastMsg', '取得中...', false);
-
-      const baseDate = document.getElementById('pBaseDate').value;
-      const year = document.getElementById('pYear').value;
 
       google.script.run
         .withSuccessHandler(res => {
@@ -296,9 +317,9 @@
           btn.disabled = false;
           lastPastData = null;
           document.getElementById('pastResult').style.display = 'none';
-          showMsg('pastMsg', err.message, true);
+          showMsg('pastMsg', getErrMsg(err), true);
         })
-        .fetchPastDayWeather(baseDate, year);
+        .fetchPastDayWeather(baseDate, yearRaw);
     }
 
     function savePast() {
@@ -312,12 +333,12 @@
 
       google.script.run
         .withSuccessHandler(res => {
-          btn.disabled = false;
+          btn.textContent = '記録済み';
           showMsg('pastMsg', res.message, false);
         })
         .withFailureHandler(err => {
           btn.disabled = false;
-          showMsg('pastMsg', err.message, true);
+          showMsg('pastMsg', getErrMsg(err), true);
         })
         .savePastDayWeather(record);
     }
@@ -335,9 +356,14 @@
         })
         .withFailureHandler(err => {
           btn.disabled = false;
-          showMsg('triggerMsg', err.message, true);
+          showMsg('triggerMsg', getErrMsg(err), true);
         })
         .setupTriggersFromSidebar();
+    }
+
+    function getErrMsg(err) {
+      if (err && typeof err === 'object' && err.message) return err.message;
+      return String(err || '不明なエラーが発生しました。');
     }
 
     function showMsg(id, text, isErr) {
