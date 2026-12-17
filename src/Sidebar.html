@@ -122,7 +122,7 @@
     <label for="fMemo">メモ（任意）</label>
     <input type="text" id="fMemo" placeholder="一言メモ">
 
-    <button id="btnSaveForecast" onclick="submitForecast()">予想を登録</button>
+    <button id="btnSaveForecast" type="button">予想を登録</button>
     <div id="forecastMsg" class="msg"></div>
   </section>
 
@@ -133,28 +133,30 @@
 
     <label for="pYear">遡る年（1940年〜）</label>
     <div class="row">
-      <select id="pYearPreset" onchange="syncYearFromPreset()"></select>
+      <select id="pYearPreset"></select>
       <input type="number" id="pYear" min="1940" placeholder="西暦">
     </div>
 
-    <button id="btnFetchPast" onclick="lookupPast()">過去データを取得</button>
+    <button id="btnFetchPast" type="button">過去データを取得</button>
 
     <div id="pastResult" class="result-box">
       <div><strong id="rDate"></strong></div>
       <div>天気：<span id="rWeather"></span></div>
       <div>気温：最高 <span id="rMax"></span>℃ / 最低 <span id="rMin"></span>℃</div>
       <div>湿度：平均 <span id="rHum"></span>%</div>
-      <button id="btnSavePast" class="sub" onclick="savePast()">この結果をシートに記録</button>
+      <label for="pMemo">記録用メモ（任意）</label>
+      <input type="text" id="pMemo" placeholder="気づいたことなど">
+      <button id="btnSavePast" class="sub" type="button">この結果をシートに記録</button>
     </div>
     <div id="pastMsg" class="msg"></div>
   </section>
 
   <section>
     <h3>自動実行トリガー</h3>
-    <div class="note">
+    <div id="triggerInfo" class="note">
       初回に1回押すと、正誤判定・メール配信・設定シートの時刻変更への自動追従が有効になります。
     </div>
-    <button id="btnSetupTriggers" class="sub" onclick="runSetupTriggers()">トリガーをセットアップ / 同期</button>
+    <button id="btnSetupTriggers" class="sub" type="button">トリガーをセットアップ / 同期</button>
     <div id="triggerMsg" class="msg"></div>
   </section>
 
@@ -163,6 +165,13 @@
     let lastPastData = null;
 
     window.addEventListener('DOMContentLoaded', () => {
+      document.getElementById('btnSaveForecast').addEventListener('click', submitForecast);
+      document.getElementById('btnFetchPast').addEventListener('click', lookupPast);
+      document.getElementById('btnSavePast').addEventListener('click', savePast);
+      document.getElementById('btnSetupTriggers').addEventListener('click', runSetupTriggers);
+      document.getElementById('pYearPreset').addEventListener('change', syncYearFromPreset);
+      document.getElementById('pYear').addEventListener('input', syncPresetFromYear);
+
       google.script.run
         .withSuccessHandler(initUI)
         .withFailureHandler(err => showMsg('initMsg', err.message, true))
@@ -174,28 +183,48 @@
       document.getElementById('fDate').value = data.tomorrowStr;
       document.getElementById('pBaseDate').value = data.todayStr;
 
+      const pYear = document.getElementById('pYear');
+      pYear.max = currentYear;
+
       const badge = document.getElementById('statusBadge');
       badge.textContent = data.dryRun
         ? `${data.locationName}（テストモード: DRY_RUN）`
         : `${data.locationName}（本番モード）`;
-      if (data.dryRun) badge.classList.add('dry');
+      badge.classList.toggle('dry', Boolean(data.dryRun));
+
+      updateTriggerInfo(data.mailHour);
 
       if (data.createdSheets && data.createdSheets.length > 0) {
         showMsg('initMsg', `シートを自動作成しました: ${data.createdSheets.join(', ')}`, false);
       }
 
       const preset = document.getElementById('pYearPreset');
+      preset.innerHTML = '';
+
+      const customOpt = document.createElement('option');
+      customOpt.value = '';
+      customOpt.textContent = 'プリセット選択';
+      preset.appendChild(customOpt);
+
       const offsets = [1, 2, 3, 5, 10, 20, 30, 50];
       offsets.forEach(n => {
         const y = currentYear - n;
         if (y >= 1940) {
           const opt = document.createElement('option');
-          opt.value = y;
+          opt.value = String(y);
           opt.textContent = `${n}年前 (${y})`;
           preset.appendChild(opt);
         }
       });
-      document.getElementById('pYear').value = currentYear - 1;
+
+      const defaultYear = String(currentYear - 1);
+      pYear.value = defaultYear;
+      preset.value = defaultYear;
+    }
+
+    function updateTriggerInfo(mailHour) {
+      const el = document.getElementById('triggerInfo');
+      el.textContent = `現在の配信時刻設定：${mailHour}時台。初回に1回押すと、正誤判定（5時台）・メール配信・設定変更への自動追従が有効になります。`;
     }
 
     function syncYearFromPreset() {
@@ -203,7 +232,20 @@
       if (val) document.getElementById('pYear').value = val;
     }
 
+    function syncPresetFromYear() {
+      const val = document.getElementById('pYear').value.trim();
+      const preset = document.getElementById('pYearPreset');
+      const matched = Array.from(preset.options).some(o => o.value === val && val !== '');
+      preset.value = matched ? val : '';
+    }
+
     function submitForecast() {
+      const tempVal = document.getElementById('fTemp').value.trim();
+      if (tempVal === '') {
+        showMsg('forecastMsg', '予想最高気温を入力してください。', true);
+        return;
+      }
+
       const btn = document.getElementById('btnSaveForecast');
       btn.disabled = true;
       showMsg('forecastMsg', '登録中...', false);
@@ -211,7 +253,7 @@
       const payload = {
         date: document.getElementById('fDate').value,
         weather: document.getElementById('fWeather').value,
-        temp: document.getElementById('fTemp').value,
+        temp: tempVal,
         memo: document.getElementById('fMemo').value,
       };
 
@@ -230,6 +272,9 @@
     function lookupPast() {
       const btn = document.getElementById('btnFetchPast');
       btn.disabled = true;
+      lastPastData = null;
+      document.getElementById('pastResult').style.display = 'none';
+      document.getElementById('pMemo').value = '';
       showMsg('pastMsg', '取得中...', false);
 
       const baseDate = document.getElementById('pBaseDate').value;
@@ -249,6 +294,8 @@
         })
         .withFailureHandler(err => {
           btn.disabled = false;
+          lastPastData = null;
+          document.getElementById('pastResult').style.display = 'none';
           showMsg('pastMsg', err.message, true);
         })
         .fetchPastDayWeather(baseDate, year);
@@ -259,6 +306,10 @@
       const btn = document.getElementById('btnSavePast');
       btn.disabled = true;
 
+      const record = Object.assign({}, lastPastData, {
+        memo: document.getElementById('pMemo').value,
+      });
+
       google.script.run
         .withSuccessHandler(res => {
           btn.disabled = false;
@@ -268,7 +319,7 @@
           btn.disabled = false;
           showMsg('pastMsg', err.message, true);
         })
-        .savePastDayWeather(lastPastData);
+        .savePastDayWeather(record);
     }
 
     function runSetupTriggers() {
@@ -279,6 +330,7 @@
       google.script.run
         .withSuccessHandler(res => {
           btn.disabled = false;
+          updateTriggerInfo(res.mailHour);
           showMsg('triggerMsg', res.message, false);
         })
         .withFailureHandler(err => {
