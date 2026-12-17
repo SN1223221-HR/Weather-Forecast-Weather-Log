@@ -2,6 +2,7 @@ const TZ = 'Asia/Tokyo';
 const MAX_RECIPIENTS = 5;
 const MAX_LOG_ROWS = 1000;
 const JUDGE_TRIGGER_HOUR = 5;
+const PLACEHOLDER_EMAIL = 'your-test-address@example.com';
 
 const SHEETS = {
   LOG_WEATHER: '天気記録',
@@ -25,7 +26,6 @@ function onOpen() {
 }
 
 function openSidebar() {
-  initSheets();
   const html = HtmlService.createHtmlOutputFromFile('Sidebar')
     .setTitle('天気予想・過去ログ');
   SpreadsheetApp.getUi().showSidebar(html);
@@ -40,15 +40,15 @@ function initSheets() {
     '日付', '予想_天気', '予想_最高気温', '予想登録日時',
     '実績_天気', '実績_最高気温', '実績_最低気温', '実績_湿度',
     '判定_天気', '判定_気温', '気温誤差', 'ステータス', 'メモ'
-  ])) created.push(SHEETS.LOG_WEATHER);
+  ], [1])) created.push(SHEETS.LOG_WEATHER);
 
   if (ensureSheet_(ss, SHEETS.PAST, [
     '取得日時', '対象日', '天気', '最高気温', '最低気温', '平均湿度', 'メモ'
-  ])) created.push(SHEETS.PAST);
+  ], [2])) created.push(SHEETS.PAST);
 
   if (ensureSheet_(ss, SHEETS.EXEC_LOG, [
     '日時', '関数', '対象', '結果', '詳細'
-  ])) created.push(SHEETS.EXEC_LOG);
+  ], [])) created.push(SHEETS.EXEC_LOG);
 
   if (!ss.getSheetByName(SHEETS.CONFIG)) {
     const cfgSheet = ss.insertSheet(SHEETS.CONFIG);
@@ -61,7 +61,7 @@ function initSheets() {
       ['気温許容誤差', 2, 'この値(℃)以内なら気温予想を正解とする'],
       ['メール配信_有効', false, 'TRUEで毎日メール配信'],
       ['メール配信_時刻', 7, '配信する時間帯（0〜23の整数。変更すると自動トリガーも追従）'],
-      ['テスト用メール', 'your-test-address@example.com', 'テスト時に使う固定アドレス'],
+      ['テスト用メール', PLACEHOLDER_EMAIL, 'テスト時に使う固定アドレス（必ず書き換えてください）'],
       ['本番用メール', '', '本番の宛先（カンマ区切り・最大5件）'],
       ['配信_天気と気温', true, '予報メールに含める'],
       ['配信_洗濯指数', true, '予報メールに含める'],
@@ -79,11 +79,15 @@ function initSheets() {
   return created;
 }
 
-function ensureSheet_(ss, name, headers) {
+function ensureSheet_(ss, name, headers, textCols) {
   if (ss.getSheetByName(name)) return false;
   const sheet = ss.insertSheet(name);
   sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
   sheet.setFrozenRows(1);
+  // 日付列などが勝手にDate型へ変換されないようテキスト書式を固定
+  (textCols || []).forEach(col => {
+    sheet.getRange(2, col, Math.max(1, sheet.getMaxRows() - 1), 1).setNumberFormat('@');
+  });
   return true;
 }
 
@@ -97,12 +101,12 @@ function getInitialSidebarData() {
   const mailHour = parseFiniteNumber_(cfg['メール配信_時刻']);
 
   return {
-    locationName: cfg['地点名'] || '東京',
+    locationName: String(cfg['地点名'] || '東京'),
     dryRun: toBool_(cfg['DRY_RUN']),
-    mailHour: mailHour !== null ? mailHour : 7,
+    mailHour: (mailHour !== null && Number.isInteger(mailHour) && mailHour >= 0 && mailHour <= 23) ? mailHour : 7,
     todayStr: formatDate_(today),
     tomorrowStr: formatDate_(tomorrow),
-    currentYear: today.getFullYear(),
+    currentYear: getCurrentYearJst_(),
     createdSheets: created,
   };
 }
@@ -114,14 +118,13 @@ function saveForecast(input) {
   }
 
   try {
-    initSheets();
-    const dateStr = String(input.date || '').trim();
-    const weather = String(input.weather || '').trim();
-    const temp = parseFiniteNumber_(input.temp);
-    const memo = String(input.memo || '').trim();
+    const dateStr = String((input && input.date) || '').trim();
+    const weather = String((input && input.weather) || '').trim();
+    const temp = parseFiniteNumber_(input && input.temp);
+    const memo = String((input && input.memo) || '').trim();
 
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
-      throw new Error('日付の形式が正しくありません。');
+    if (!isValidDateStr_(dateStr)) {
+      throw new Error('実在する日付（YYYY-MM-DD）を指定してください。');
     }
     if (!WEATHER_LABELS.includes(weather)) {
       throw new Error('天気は「晴れ・曇り・雨・雪」から選んでください。');
@@ -130,49 +133,42 @@ function saveForecast(input) {
       throw new Error('予想最高気温は -50〜60 の数値で入力してください。');
     }
 
-    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.LOG_WEATHER);
+    const sheet = requireSheet_(SHEETS.LOG_WEATHER);
     const nowStr = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm:ss');
-    const lastRow = sheet.getLastRow();
-    let targetRow = -1;
-    let existingRow = null;
+    const safeMemo = sanitizeSheetText_(memo);
+    const match = findWeatherRowByDate_(sheet, dateStr);
 
-    if (lastRow >= 2) {
-      const rows = sheet.getRange(2, 1, lastRow - 1, 13).getValues();
-      for (let i = 0; i < rows.length; i++) {
-        if (normalizeDateValue_(rows[i][0]) === dateStr) {
-          targetRow = i + 2;
-          existingRow = rows[i];
-          break;
-        }
-      }
-    }
-
-    if (targetRow === -1) {
-      sheet.appendRow([
+    if (!match) {
+      const nextRow = sheet.getLastRow() + 1;
+      sheet.getRange(nextRow, 1).setNumberFormat('@');
+      sheet.getRange(nextRow, 1, 1, 13).setValues([[
         dateStr, weather, temp, nowStr,
         '', '', '', '',
-        '', '', '', '未判定', memo
-      ]);
+        '', '', '', '未判定', safeMemo
+      ]]);
       writeLog_('saveForecast', dateStr, 'OK', `新規登録: ${weather} / ${temp}℃`);
       return { message: `${dateStr} の予想を登録しました。` };
     }
 
-    if (String(existingRow[11] || '').trim() === '判定済') {
+    if (String(match.row[11] || '').trim() === '判定済') {
       throw new Error(`${dateStr} はすでに判定済みのため、予想を変更できません。`);
     }
 
     const cfg = loadConfig_();
     if (toBool_(cfg['DRY_RUN'])) {
-      writeLog_('saveForecast', dateStr, 'DRY_RUN', `既存行(${targetRow}行目)の更新予定: ${weather} / ${temp}℃`);
+      writeLog_('saveForecast', dateStr, 'DRY_RUN', `既存行(${match.rowIndex}行目)の更新予定: ${weather} / ${temp}℃`);
       return { message: `[DRY_RUN] ${dateStr} は既存行があるため更新をスキップしました（ログ出力済）。` };
     }
 
-    existingRow[0] = dateStr;
-    existingRow[1] = weather;
-    existingRow[2] = temp;
-    existingRow[3] = nowStr;
-    if (memo !== '') existingRow[12] = memo;
-    sheet.getRange(targetRow, 1, 1, 13).setValues([existingRow]);
+    const updated = match.row.slice();
+    updated[0] = dateStr;
+    updated[1] = weather;
+    updated[2] = temp;
+    updated[3] = nowStr;
+    if (memo !== '') updated[12] = safeMemo;
+
+    sheet.getRange(match.rowIndex, 1).setNumberFormat('@');
+    sheet.getRange(match.rowIndex, 1, 1, 13).setValues([updated]);
 
     writeLog_('saveForecast', dateStr, 'OK', `既存行更新: ${weather} / ${temp}℃`);
     return { message: `${dateStr} の予想を更新しました。` };
@@ -182,22 +178,22 @@ function saveForecast(input) {
 }
 
 function fetchPastDayWeather(baseDateStr, year) {
-  initSheets();
   const cfg = loadConfig_();
   return fetchPastDayWeatherCore_(baseDateStr, year, cfg);
 }
 
 function fetchPastDayWeatherCore_(baseDateStr, year, cfg) {
   const y = parseFiniteNumber_(year);
-  const currentYear = new Date().getFullYear();
+  const currentYear = getCurrentYearJst_();
   if (y === null || !Number.isInteger(y) || y < 1940 || y > currentYear) {
-    throw new Error(`取得できる年は 1940〜${currentYear} までです。`);
+    throw new Error(`取得できる年は 1940〜${currentYear} の整数です。`);
   }
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(baseDateStr || '').trim())) {
-    throw new Error('基準日の形式が不正です。');
+  const cleanBase = String(baseDateStr || '').trim();
+  if (!isValidDateStr_(cleanBase)) {
+    throw new Error('基準日が正しくありません。');
   }
 
-  const mmdd = String(baseDateStr).trim().slice(5);
+  const mmdd = cleanBase.slice(5);
   let targetDate = `${y}-${mmdd}`;
   if (mmdd === '02-29' && !isLeapYear_(y)) {
     targetDate = `${y}-02-28`;
@@ -218,22 +214,23 @@ function savePastDayWeather(record) {
   if (!lock.tryLock(10000)) throw new Error('処理が混み合っています。');
 
   try {
-    initSheets();
-    if (!record || !/^\d{4}-\d{2}-\d{2}$/.test(String(record.date || ''))) {
+    if (!record || !isValidDateStr_(record.date)) {
       throw new Error('保存対象のデータが不正です。もう一度取得してください。');
     }
 
-    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.PAST);
+    const sheet = requireSheet_(SHEETS.PAST);
     const nowStr = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm:ss');
-    sheet.appendRow([
+    const nextRow = sheet.getLastRow() + 1;
+    sheet.getRange(nextRow, 2).setNumberFormat('@');
+    sheet.getRange(nextRow, 1, 1, 7).setValues([[
       nowStr,
       String(record.date),
-      String(record.weather || ''),
+      sanitizeSheetText_(record.weather || ''),
       record.tempMax ?? '',
       record.tempMin ?? '',
       record.humidity ?? '',
-      String(record.memo || '').trim(),
-    ]);
+      sanitizeSheetText_(String(record.memo || '').trim()),
+    ]]);
     writeLog_('savePastDayWeather', record.date, 'OK', '過去データ追記');
     return { message: `${record.date} のデータをシートに記録しました。` };
   } finally {
@@ -242,10 +239,14 @@ function savePastDayWeather(record) {
 }
 
 function setupTriggersFromSidebar() {
-  const mailHour = setupTriggersCore_();
+  const result = setupTriggersCore_();
+  let msg = `トリガーを反映しました（正誤判定: ${JUDGE_TRIGGER_HOUR}時台 / メール: ${result.mailHour}時台 / 設定変更の自動追従ON）`;
+  if (result.hasManualMailTrigger) {
+    msg += ' ※手動設定のメールトリガーも残っています（同日1通に抑止されますが早い時刻で発火します）';
+  }
   return {
-    message: `トリガーを反映しました（正誤判定: ${JUDGE_TRIGGER_HOUR}時台 / メール: ${mailHour}時台 / 設定変更の自動追従ON）`,
-    mailHour: mailHour,
+    message: msg,
+    mailHour: result.mailHour,
   };
 }
 
@@ -253,71 +254,94 @@ function setupTriggersFromSidebar() {
 
 function runJudgeYesterday() {
   const lock = LockService.getScriptLock();
-  if (!lock.tryLock(15000)) return;
+  if (!lock.tryLock(15000)) {
+    writeLog_('runJudgeYesterday', '-', 'SKIP', '他処理と重複したためスキップ');
+    return;
+  }
 
   try {
-    initSheets();
     const cfg = loadConfig_();
-    const dryRun = toBool_(cfg['DRY_RUN']);
-    const rawTol = parseFiniteNumber_(cfg['気温許容誤差']);
-    const tolerance = (rawTol !== null && rawTol >= 0) ? rawTol : 2;
-    const yesterdayStr = formatDate_(addDays_(new Date(), -1));
-
-    const actual = fetchWeatherForDate_(yesterdayStr, cfg);
-    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.LOG_WEATHER);
-    const lastRow = sheet.getLastRow();
-
-    let targetRow = -1;
-    let existing = null;
-
-    if (lastRow >= 2) {
-      const rows = sheet.getRange(2, 1, lastRow - 1, 13).getValues();
-      for (let i = 0; i < rows.length; i++) {
-        if (normalizeDateValue_(rows[i][0]) === yesterdayStr) {
-          targetRow = i + 2;
-          existing = rows[i];
-          break;
-        }
-      }
-    }
-
-    let weatherJudge = '未予想';
-    let tempJudge = '未予想';
-    let tempDiff = '';
-
-    if (existing && String(existing[1] || '').trim() !== '') {
-      weatherJudge = (String(existing[1]).trim() === actual.weather) ? '○' : '×';
-    }
-    const predictedTemp = existing ? parseFiniteNumber_(existing[2]) : null;
-    if (predictedTemp !== null) {
-      const diff = round1_(actual.tempMax - predictedTemp);
-      tempDiff = diff;
-      tempJudge = Math.abs(diff) <= tolerance ? '○' : '×';
-    }
-
-    const resultCols = [
-      actual.weather, actual.tempMax, actual.tempMin, actual.humidity,
-      weatherJudge, tempJudge, tempDiff, '判定済'
-    ];
-
-    if (dryRun) {
-      writeLog_('runJudgeYesterday', yesterdayStr, 'DRY_RUN', `実績:${actual.weather}/${actual.tempMax}℃ 判定:${weatherJudge}/${tempJudge}`);
-      return;
-    }
-
-    if (targetRow === -1) {
-      sheet.appendRow([yesterdayStr, '', '', '', ...resultCols, '']);
-    } else {
-      sheet.getRange(targetRow, 5, 1, 8).setValues([resultCols]);
-    }
-
-    writeLog_('runJudgeYesterday', yesterdayStr, 'OK', `実績:${actual.weather}/${actual.tempMax}℃ 判定:${weatherJudge}/${tempJudge}`);
-  } catch (err) {
-    writeLog_('runJudgeYesterday', '-', 'ERROR', err.message);
-    throw err;
+    judgeYesterdayCore_(cfg);
   } finally {
     lock.releaseLock();
   }
+}
+
+// ロック取得済みのコンテキストから呼ぶ内部実装（メール配信前の自動補完と共用）
+function judgeYesterdayCore_(cfg) {
+  const dryRun = toBool_(cfg['DRY_RUN']);
+  const rawTol = parseFiniteNumber_(cfg['気温許容誤差']);
+  const tolerance = (rawTol !== null && rawTol >= 0) ? rawTol : 2;
+  const yesterdayStr = formatDate_(addDays_(new Date(), -1));
+
+  const sheet = requireSheet_(SHEETS.LOG_WEATHER);
+  const match = findWeatherRowByDate_(sheet, yesterdayStr);
+
+  // 冪等性担保：すでに判定済みならAPIを叩かず既存サマリーを返す
+  if (match && String(match.row[11] || '').trim() === '判定済') {
+    writeLog_('runJudgeYesterday', yesterdayStr, 'SKIP', 'すでに判定済み');
+    return {
+      status: 'SKIP',
+      summary: formatJudgeSummaryFromRow_(match.row),
+    };
+  }
+
+  let actual;
+  try {
+    actual = fetchWeatherForDate_(yesterdayStr, cfg);
+  } catch (err) {
+    if (!dryRun && match) {
+      sheet.getRange(match.rowIndex, 12).setValue('取得エラー');
+    }
+    writeLog_('runJudgeYesterday', yesterdayStr, 'ERROR', err.message);
+    throw err;
+  }
+
+  const existing = match ? match.row : null;
+  let weatherJudge = '未予想';
+  let tempJudge = '未予想';
+  let tempDiff = '';
+
+  if (existing && String(existing[1] || '').trim() !== '') {
+    weatherJudge = (String(existing[1]).trim() === actual.weather) ? '○' : '×';
+  }
+  const predictedTemp = existing ? parseFiniteNumber_(existing[2]) : null;
+  if (predictedTemp !== null) {
+    const diff = round1_(actual.tempMax - predictedTemp);
+    tempDiff = diff;
+    tempJudge = Math.abs(diff) <= tolerance ? '○' : '×';
+  }
+
+  const resultCols = [
+    actual.weather, actual.tempMax, actual.tempMin, actual.humidity,
+    weatherJudge, tempJudge, tempDiff, '判定済'
+  ];
+
+  const virtualRow = existing
+    ? [existing[0], existing[1], existing[2], existing[3], ...resultCols, existing[12]]
+    : [yesterdayStr, '', '', '', ...resultCols, ''];
+
+  if (dryRun) {
+    writeLog_('runJudgeYesterday', yesterdayStr, 'DRY_RUN', `実績:${actual.weather}/${actual.tempMax}℃ 判定:${weatherJudge}/${tempJudge}`);
+    return {
+      status: 'DRY_RUN',
+      summary: formatJudgeSummaryFromRow_(virtualRow),
+    };
+  }
+
+  if (!match) {
+    const nextRow = sheet.getLastRow() + 1;
+    sheet.getRange(nextRow, 1).setNumberFormat('@');
+    sheet.getRange(nextRow, 1, 1, 13).setValues([virtualRow]);
+  } else {
+    sheet.getRange(match.rowIndex, 5, 1, 8).setValues([resultCols]);
+  }
+
+  writeLog_('runJudgeYesterday', yesterdayStr, 'OK', `実績:${actual.weather}/${actual.tempMax}℃ 判定:${weatherJudge}/${tempJudge}`);
+  return {
+    status: 'OK',
+    summary: formatJudgeSummaryFromRow_(virtualRow),
+  };
 }
 
 // ===== 天気予報メール配信（2ルート入口） =====
@@ -340,7 +364,6 @@ function executeDailyWeatherMail_(routeLabel) {
   }
 
   try {
-    initSheets();
     const cfg = loadConfig_();
     const dryRun = toBool_(cfg['DRY_RUN']);
     const todayStr = formatDate_(new Date());
@@ -368,7 +391,7 @@ function executeDailyWeatherMail_(routeLabel) {
 
     if (dryRun) {
       const masked = recipients.map(maskEmail_).join(', ');
-      writeLog_('executeDailyWeatherMail', `${todayStr} (${routeLabel})`, 'DRY_RUN', `宛先:[${masked}] 件名:${subject}\n${body.slice(0, 200)}...`);
+      writeLog_('executeDailyWeatherMail', `${todayStr} (${routeLabel})`, 'DRY_RUN', `宛先:[${masked}] 件名:${subject}\n${body.slice(0, 250)}...`);
       return;
     }
 
@@ -377,12 +400,15 @@ function executeDailyWeatherMail_(routeLabel) {
       throw new Error(`メール送信上限が不足しています（残り ${remaining} 通 / 必要 ${recipients.length} 通）。`);
     }
 
-    MailApp.sendEmail({
+    const mailOptions = {
       to: recipients[0],
-      bcc: recipients.slice(1).join(','),
       subject: subject,
       body: body,
-    });
+    };
+    if (recipients.length > 1) {
+      mailOptions.bcc = recipients.slice(1).join(',');
+    }
+    MailApp.sendEmail(mailOptions);
 
     props.setProperty('LAST_MAIL_SENT_DATE', todayStr);
     writeLog_('executeDailyWeatherMail', `${todayStr} (${routeLabel})`, 'OK', `送信完了(${recipients.length}件): ${recipients.map(maskEmail_).join(', ')}`);
@@ -425,7 +451,16 @@ function buildMailBody_(todayStr, cfg, f) {
   }
 
   if (toBool_(cfg['配信_昨日の予想結果'])) {
-    const yest = getYesterdayJudgeSummary_();
+    let yest = getYesterdayJudgeSummary_();
+    // メールが判定トリガーより早く走る設定や前日判定失敗時は、ここで自動補完する
+    if (!yest) {
+      try {
+        const res = judgeYesterdayCore_(cfg);
+        yest = res.summary;
+      } catch (e) {
+        // 補完失敗しても予報メール本体は送る
+      }
+    }
     if (yest) {
       lines.push('■ 昨日の予想結果');
       lines.push(yest);
@@ -435,7 +470,7 @@ function buildMailBody_(todayStr, cfg, f) {
 
   if (toBool_(cfg['配信_昨年の同日天気'])) {
     try {
-      const lastYear = new Date().getFullYear() - 1;
+      const lastYear = getCurrentYearJst_() - 1;
       const past = fetchPastDayWeatherCore_(todayStr, lastYear, cfg);
       const humText = past.humidity !== '' ? `${past.humidity}%` : '-';
       lines.push(`■ 昨年の今日（${past.date}）`);
@@ -496,13 +531,15 @@ function calcClothingAdvice_(f) {
 // ===== トリガー管理（設定シート連動） =====
 
 function setupTriggers() {
-  const mailHour = setupTriggersCore_();
-  SpreadsheetApp.getUi().alert(
-    `トリガーをセットアップしました。\n`
+  const res = setupTriggersCore_();
+  let msg = `トリガーをセットアップしました。\n`
     + `・正誤判定：毎朝 ${JUDGE_TRIGGER_HOUR}時台\n`
-    + `・予報メール：毎日 ${mailHour}時台\n`
-    + `・設定シート連動：ON（時刻を変えると自動で追従します）`
-  );
+    + `・予報メール：毎日 ${res.mailHour}時台\n`
+    + `・設定シート連動：ON（時刻を変えると自動で追従します）`;
+  if (res.hasManualMailTrigger) {
+    msg += `\n\n※手動トリガー（runDailyWeatherMailManualTrigger）も有効です。同日1通に抑止されますが、早い方の時刻で送信されます。`;
+  }
+  SpreadsheetApp.getUi().alert(msg);
 }
 
 function setupTriggersCore_() {
@@ -516,11 +553,15 @@ function setupTriggersCore_() {
     const cfg = loadConfig_();
     const mailHour = validateMailHour_(cfg['メール配信_時刻']);
 
-    // 自動管理している3つだけを入れ替える（手動設定の runDailyWeatherMailManualTrigger は触らない）
     const managed = ['runJudgeYesterday', 'runDailyWeatherMail', 'onConfigEdited'];
+    let hasManualMailTrigger = false;
+
     ScriptApp.getProjectTriggers().forEach(t => {
-      if (managed.includes(t.getHandlerFunction())) {
+      const fn = t.getHandlerFunction();
+      if (managed.includes(fn)) {
         ScriptApp.deleteTrigger(t);
+      } else if (fn === 'runDailyWeatherMailManualTrigger') {
+        hasManualMailTrigger = true;
       }
     });
 
@@ -544,13 +585,12 @@ function setupTriggersCore_() {
       .create();
 
     writeLog_('setupTriggers', '-', 'OK', `判定:${JUDGE_TRIGGER_HOUR}時台 / メール:${mailHour}時台 / 設定連動ON`);
-    return mailHour;
+    return { mailHour, hasManualMailTrigger };
   } finally {
     lock.releaseLock();
   }
 }
 
-// インストール可能な編集時トリガー：設定シートの「メール配信_時刻」変更に自動追従
 function onConfigEdited(e) {
   if (!e || !e.range) return;
   const sheet = e.range.getSheet();
@@ -588,7 +628,7 @@ function onConfigEdited(e) {
     writeLog_('onConfigEdited', 'メール配信_時刻', 'OK', `自動トリガーを ${mailHour}時台 に更新`);
     safeToast_(`メール配信トリガーを ${mailHour}時台 に更新しました`);
   } catch (err) {
-    writeLog_('onConfigEdited', 'メール配信_時刻', 'ERROR', err.message);
+    writeLog_('onConfigEdited', 'メール配信_時刻', 'ERROR', `${err.message}（前回のトリガー時刻を維持）`);
     safeToast_(`トリガー更新エラー: ${err.message}`);
   } finally {
     lock.releaseLock();
@@ -614,7 +654,7 @@ function fetchForecastToday_(cfg) {
 
   const json = fetchJson_(url);
   const d = json.daily;
-  if (!d || !d.time || d.time.length === 0) {
+  if (!d || !Array.isArray(d.time) || d.time.length === 0) {
     throw new Error('予報データが取得できませんでした。');
   }
   if (d.weather_code[0] == null || d.temperature_2m_max[0] == null || d.temperature_2m_min[0] == null) {
@@ -639,9 +679,11 @@ function fetchForecastToday_(cfg) {
 }
 
 function fetchWeatherForDate_(dateStr, cfg) {
+  if (!isValidDateStr_(dateStr)) {
+    throw new Error(`日付形式が不正です: ${dateStr}`);
+  }
   const { lat, lon } = validateCoords_(cfg);
 
-  // JST 0時基準で日数差を計算し、直近14日以内はArchive遅延を避けてForecast側を使う
   const todayStr = formatDate_(new Date());
   const todayMs = new Date(`${todayStr}T00:00:00+09:00`).getTime();
   const targetMs = new Date(`${dateStr}T00:00:00+09:00`).getTime();
@@ -667,7 +709,7 @@ function fetchWeatherForDate_(dateStr, cfg) {
 
   const json = fetchJson_(url);
   const d = json.daily;
-  const idx = d && d.time ? d.time.indexOf(dateStr) : -1;
+  const idx = d && Array.isArray(d.time) ? d.time.indexOf(dateStr) : -1;
   if (idx === -1) {
     throw new Error(`${dateStr} の気象データが見つかりませんでした。`);
   }
@@ -694,14 +736,42 @@ function validateCoords_(cfg) {
   return { lat, lon };
 }
 
+// 一時的な通信障害・429・5xx は指数バックオフで最大3回リトライ
 function fetchJson_(url) {
-  const res = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
-  const code = res.getResponseCode();
-  const text = res.getContentText();
-  if (code < 200 || code >= 300) {
-    throw new Error(`気象APIエラー (HTTP ${code}): ${text.slice(0, 150)}`);
+  const maxAttempts = 3;
+  let lastErr = null;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      const res = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+      const code = res.getResponseCode();
+      const text = res.getContentText();
+
+      if (code >= 200 && code < 300) {
+        try {
+          return JSON.parse(text);
+        } catch (parseErr) {
+          throw new Error(`気象APIのJSON解析に失敗しました: ${text.slice(0, 100)}`);
+        }
+      }
+
+      const retryable = (code === 429 || code >= 500);
+      lastErr = new Error(`気象APIエラー (HTTP ${code}): ${text.slice(0, 150)}`);
+      if (!retryable) throw lastErr;
+    } catch (err) {
+      lastErr = err;
+      // 4xxエラーなどリトライ不要な例外はそのまま抜ける
+      if (/気象APIエラー \(HTTP 4(?!29)\d\d\)/.test(err.message)) {
+        throw err;
+      }
+    }
+
+    if (attempt < maxAttempts - 1) {
+      Utilities.sleep(1000 * Math.pow(2, attempt));
+    }
   }
-  return JSON.parse(text);
+
+  throw lastErr || new Error('気象APIへの接続に失敗しました。');
 }
 
 function wmoToLabel_(code) {
@@ -716,9 +786,16 @@ function wmoToLabel_(code) {
 
 // ===== ユーティリティ =====
 
+function requireSheet_(name) {
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(name);
+  if (!sheet) {
+    throw new Error(`シート「${name}」が見つかりません。サイドバーを開いて初期化してください。`);
+  }
+  return sheet;
+}
+
 function loadConfig_() {
-  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.CONFIG);
-  if (!sheet) throw new Error('設定シートがありません。サイドバーを開いて初期化してください。');
+  const sheet = requireSheet_(SHEETS.CONFIG);
   const lastRow = sheet.getLastRow();
   if (lastRow < 2) return {};
   const rows = sheet.getRange(2, 1, lastRow - 1, 2).getValues();
@@ -729,28 +806,50 @@ function loadConfig_() {
   return cfg;
 }
 
-function getYesterdayJudgeSummary_() {
-  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.LOG_WEATHER);
-  if (!sheet || sheet.getLastRow() < 2) return '';
-  const yesterdayStr = formatDate_(addDays_(new Date(), -1));
-  const rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, 12).getValues();
-
+function findWeatherRowByDate_(sheet, dateStr) {
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return null;
+  const rows = sheet.getRange(2, 1, lastRow - 1, 13).getValues();
   for (let i = 0; i < rows.length; i++) {
-    if (normalizeDateValue_(rows[i][0]) === yesterdayStr) {
-      const r = rows[i];
-      if (String(r[11] || '').trim() !== '判定済') return '';
-      if (String(r[1] || '').trim() === '' && parseFiniteNumber_(r[2]) === null) return '';
-      return `予想: ${r[1]} / ${r[2]}℃ → 実績: ${r[4]} / ${r[5]}℃（天気:${r[8]} / 気温:${r[9]}）`;
+    if (normalizeDateValue_(rows[i][0]) === dateStr) {
+      return { rowIndex: i + 2, row: rows[i] };
     }
   }
-  return '';
+  return null;
+}
+
+function getYesterdayJudgeSummary_() {
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.LOG_WEATHER);
+  if (!sheet) return '';
+  const yesterdayStr = formatDate_(addDays_(new Date(), -1));
+  const match = findWeatherRowByDate_(sheet, yesterdayStr);
+  if (!match || String(match.row[11] || '').trim() !== '判定済') return '';
+  return formatJudgeSummaryFromRow_(match.row);
+}
+
+function formatJudgeSummaryFromRow_(r) {
+  if (String(r[1] || '').trim() === '' && parseFiniteNumber_(r[2]) === null) return '';
+  return `予想: ${r[1]} / ${r[2]}℃ → 実績: ${r[4]} / ${r[5]}℃（天気:${r[8]} / 気温:${r[9]}）`;
 }
 
 function resolveRecipients_(cfg, dryRun) {
   const raw = dryRun ? String(cfg['テスト用メール'] || '') : String(cfg['本番用メール'] || '');
-  const list = raw.split(',')
-    .map(s => s.trim())
-    .filter(s => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s));
+  const seen = new Set();
+  const list = [];
+
+  raw.split(',').forEach(part => {
+    const addr = part.trim();
+    if (!addr) return;
+    if (addr.toLowerCase() === PLACEHOLDER_EMAIL) {
+      throw new Error('設定シートのテスト用メールアドレスを実際のアドレスに変更してください。');
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(addr)) return;
+    const key = addr.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      list.push(addr);
+    }
+  });
 
   if (list.length > MAX_RECIPIENTS) {
     throw new Error(`送信先は最大 ${MAX_RECIPIENTS} 件までです。`);
@@ -763,7 +862,13 @@ function writeLog_(fn, target, result, detail) {
     const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.EXEC_LOG);
     if (!sheet) return;
     const now = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm:ss');
-    sheet.appendRow([now, fn, target, result, String(detail || '').slice(0, 500)]);
+    sheet.appendRow([
+      now,
+      sanitizeSheetText_(fn),
+      sanitizeSheetText_(target),
+      sanitizeSheetText_(result),
+      sanitizeSheetText_(String(detail || '').slice(0, 500)),
+    ]);
 
     const excess = sheet.getLastRow() - (MAX_LOG_ROWS + 1);
     if (excess > 0) {
@@ -774,11 +879,16 @@ function writeLog_(fn, target, result, detail) {
   }
 }
 
+function sanitizeSheetText_(val) {
+  const s = String(val == null ? '' : val);
+  return /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+}
+
 function safeToast_(msg) {
   try {
     SpreadsheetApp.getActiveSpreadsheet().toast(msg, '天気ツール', 5);
   } catch (e) {
-    // UIが無い実行コンテキストでは何もしない
+    // UIの無いトリガー実行時は無視
   }
 }
 
@@ -787,6 +897,16 @@ function maskEmail_(email) {
   if (parts.length !== 2) return '***';
   const head = parts[0].slice(0, 2);
   return `${head}***@${parts[1]}`;
+}
+
+function isValidDateStr_(str) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(str || '').trim());
+  if (!m) return false;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;
 }
 
 function normalizeDateValue_(val) {
@@ -804,6 +924,10 @@ function parseFiniteNumber_(val) {
   if (typeof val === 'string' && val.trim() === '') return null;
   const n = Number(val);
   return Number.isFinite(n) ? n : null;
+}
+
+function getCurrentYearJst_() {
+  return Number(Utilities.formatDate(new Date(), TZ, 'yyyy'));
 }
 
 function formatDate_(date) {
